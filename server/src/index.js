@@ -38,7 +38,29 @@ if (allowedOrigins) {
 } else {
   app.use(cors());
 }
-app.use(express.json());
+app.use(express.json({ limit: '16kb' }));
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('X-Frame-Options', 'DENY');
+  next();
+});
+
+// Best-effort in-process rate limit for write endpoints (demo has no auth;
+// this only bounds spam/memory growth, it is not an authorization control).
+const writeBuckets = new Map();
+function rateLimitWrites(req, res, next) {
+  const key = req.ip || 'unknown';
+  const now = Date.now();
+  const bucket = writeBuckets.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    writeBuckets.set(key, { count: 1, resetAt: now + 10 * 60 * 1000 });
+    return next();
+  }
+  bucket.count += 1;
+  if (bucket.count > 60) return res.status(429).json({ error: 'Too many requests' });
+  return next();
+}
 app.use(express.static(staticDir));
 
 const CURRENT_USER_ID = 'user-1';
@@ -323,9 +345,9 @@ app.get('/api/tracks/search', (req, res) => {
   res.json({ tracks: results });
 });
 
-app.post('/api/matches', (req, res) => {
-  const userId = req.body?.userId ?? CURRENT_USER_ID;
-  const targetId = req.body?.targetId;
+app.post('/api/matches', rateLimitWrites, (req, res) => {
+  const userId = typeof req.body?.userId === 'string' ? req.body.userId.slice(0, 64) : CURRENT_USER_ID;
+  const targetId = typeof req.body?.targetId === 'string' ? req.body.targetId.slice(0, 64) : undefined;
   const isSuperLike = Boolean(req.body?.superLike);
 
   if (!targetId) {
@@ -359,6 +381,7 @@ app.post('/api/matches', (req, res) => {
 
   if (!existingMatch) {
     matchHistory.unshift(match);
+    if (matchHistory.length > 500) matchHistory.length = 500;
     io.emit('new-match', {
       ...match,
       profile,
@@ -374,7 +397,7 @@ app.post('/api/matches', (req, res) => {
   });
 });
 
-app.post('/api/rewind', (req, res) => {
+app.post('/api/rewind', rateLimitWrites, (req, res) => {
   const { targetId } = req.body ?? {};
   if (!targetId) {
     return res.status(400).json({ error: 'targetId is required' });
